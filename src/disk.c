@@ -91,21 +91,30 @@ typedef struct diskstats {
 
   derive_t read_sectors;
   derive_t write_sectors;
+  derive_t discard_sectors;
 
   derive_t read_bytes;
   derive_t write_bytes;
+  derive_t discard_bytes;
 
   derive_t read_ops;
   derive_t write_ops;
+  derive_t discard_ops;
+  derive_t flush_ops;
   derive_t read_time;
   derive_t write_time;
+  derive_t discard_time;
+  derive_t flush_time;
 
   derive_t avg_read_time;
   derive_t avg_write_time;
+  derive_t avg_discard_time;
 
   bool has_merged;
   bool has_in_progress;
   bool has_io_time;
+  bool has_discard;
+  bool has_flush;
 
   struct diskstats *next;
 } diskstats_t;
@@ -304,6 +313,7 @@ static int disk_shutdown(void) {
 
 static void disk_submit(const char *plugin_instance, const char *type,
                         derive_t read, derive_t write) {
+#if 0
   value_list_t vl = VALUE_LIST_INIT;
   value_t values[] = {
       {.derive = read},
@@ -317,6 +327,26 @@ static void disk_submit(const char *plugin_instance, const char *type,
   sstrncpy(vl.type, type, sizeof(vl.type));
 
   plugin_dispatch_values(&vl);
+#endif
+  const char *types[] = ("read", "write");
+
+  for (unsigned i = 0; i < 2; i++) {
+    value_list_t vl = VALUE_LIST_INIT;
+
+    vl.values = &(value_t){.derive = (i == 0) ? read : write};
+    vl.values_len = 1;
+
+    sstrncpy(vl.plugin, "disk", sizeof(vl.plugin));
+    sstrncpy(vl.plugin_instance, plugin_instance, sizeof(vl.plugin_instance));
+    sstrncpy(vl.type, type, sizeof(vl.type));
+    strncat(vl.type, "_complex", sizeof(vl.type) - strlen("_complex") - 1);
+    sstrncpy(vl.type_instance, types[i], sizeof(vl.type_instance));
+
+    plugin_dispatch_values(&vl);
+
+    //submit_one(plugin_instance, type ## _complex, types[i], (i == 0) ? read : write);
+  }
+
 } /* void disk_submit */
 
 #if KERNEL_FREEBSD || (HAVE_SYSCTL && KERNEL_NETBSD) || KERNEL_LINUX
@@ -353,6 +383,21 @@ static void submit_in_progress(char const *disk_name, gauge_t in_progress) {
 #endif /* KERNEL_FREEBSD || KERNEL_LINUX */
 
 #if KERNEL_LINUX
+static void submit_one(const char *plugin_instance, const char *type,
+                        const char *type_instance, derive_t value) {
+  value_list_t vl = VALUE_LIST_INIT;
+
+  vl.values = &(value_t){.derive = value};
+  vl.values_len = 1;
+
+  sstrncpy(vl.plugin, "disk", sizeof(vl.plugin));
+  sstrncpy(vl.plugin_instance, plugin_instance, sizeof(vl.plugin_instance));
+  sstrncpy(vl.type, type, sizeof(vl.type));
+  sstrncpy(vl.type_instance, type_instance, sizeof(vl.type_instance));
+
+  plugin_dispatch_values(&vl);
+}
+
 static counter_t disk_calc_time_incr(counter_t delta_time,
                                      counter_t delta_ops) {
   double interval = CDTIME_T_TO_DOUBLE(plugin_get_interval());
@@ -702,6 +747,7 @@ static int disk_read(void) {
 
   derive_t read_sectors = 0;
   derive_t write_sectors = 0;
+  derive_t discard_sectors = 0;
 
   derive_t read_ops = 0;
   derive_t read_merged = 0;
@@ -709,6 +755,11 @@ static int disk_read(void) {
   derive_t write_ops = 0;
   derive_t write_merged = 0;
   derive_t write_time = 0;
+  derive_t discard_ops = 0;
+  derive_t discard_merged = 0;
+  derive_t discard_time = 0;
+  derive_t flush_ops = 0;
+  derive_t flush_time = 0;
   gauge_t in_progress = NAN;
   derive_t io_time = 0;
   derive_t weighted_time = 0;
@@ -776,11 +827,23 @@ static int disk_read(void) {
 
       io_time = atof(fields[12]);
       weighted_time = atof(fields[13]);
+
+      if (numfields >= 18) {
+        discard_ops = atoll(fields[15]);
+        discard_merged = atoll(fields[16]);
+        discard_sectors = atoll(fields[17]);
+        discard_time = atoll(fields[18]);
+      }
+      if (numfields >= 20) {
+        flush_ops = atoll(fields[19]);
+        flush_time = atoll(fields[20]);
+      }
     }
 
     {
       derive_t diff_read_sectors;
       derive_t diff_write_sectors;
+      derive_t diff_discard_sectors;
 
       /* If the counter wraps around, it's only 32 bits.. */
       if (read_sectors < ds->read_sectors)
@@ -791,11 +854,17 @@ static int disk_read(void) {
         diff_write_sectors = 1 + write_sectors + (UINT_MAX - ds->write_sectors);
       else
         diff_write_sectors = write_sectors - ds->write_sectors;
+      if (discard_sectors < ds->discard_sectors)
+        diff_discard_sectors = 1 + discard_sectors + (UINT_MAX - ds->discard_sectors);
+      else
+        diff_discard_sectors = discard_sectors - ds->discard_sectors;
 
       ds->read_bytes += 512 * diff_read_sectors;
       ds->write_bytes += 512 * diff_write_sectors;
+      ds->discard_bytes += 512 * diff_discard_sectors;
       ds->read_sectors = read_sectors;
       ds->write_sectors = write_sectors;
+      ds->discard_sectors = discard_sectors;
     }
 
     /* Calculate the average time an io-op needs to complete */
@@ -818,6 +887,16 @@ static int disk_read(void) {
       else
         diff_write_ops = write_ops - ds->write_ops;
 
+      if (discard_ops < ds->discard_ops)
+        diff_discard_ops = 1 + discard_ops + (UINT_MAX - ds->discard_ops);
+      else
+        diff_discard_ops = discard_ops - ds->discard_ops;
+
+      if (flush_ops < ds->flush_ops)
+        diff_flush_ops = 1 + flush_ops + (UINT_MAX - ds->flush_ops);
+      else
+        diff_flush_ops = flush_ops - ds->flush_ops;
+
       if (read_time < ds->read_time)
         diff_read_time = 1 + read_time + (UINT_MAX - ds->read_time);
       else
@@ -828,16 +907,33 @@ static int disk_read(void) {
       else
         diff_write_time = write_time - ds->write_time;
 
+      if (discard_time < ds->discard_time)
+        diff_discard_time = 1 + discard_time + (UINT_MAX - ds->discard_time);
+      else
+        diff_discard_time = discard_time - ds->discard_time;
+
+      if (flush_time < ds->flush_time)
+        diff_flush_time = 1 + flush_time + (UINT_MAX - ds->flush_time);
+      else
+        diff_flush_time = flush_time - ds->flush_time;
+
       if (diff_read_ops != 0)
         ds->avg_read_time += disk_calc_time_incr(diff_read_time, diff_read_ops);
       if (diff_write_ops != 0)
         ds->avg_write_time +=
             disk_calc_time_incr(diff_write_time, diff_write_ops);
+      if (diff_discard_ops != 0)
+        ds->avg_discard_time +=
+            disk_calc_time_incr(diff_discard_time, diff_discard_ops);
 
       ds->read_ops = read_ops;
       ds->read_time = read_time;
       ds->write_ops = write_ops;
       ds->write_time = write_time;
+      ds->discard_ops = discard_ops;
+      ds->discard_time = discard_time;
+      ds->flush_ops = flush_ops;
+      ds->flush_time = flush_time;
 
       if (read_merged || write_merged)
         ds->has_merged = true;
@@ -847,6 +943,12 @@ static int disk_read(void) {
 
       if (io_time)
         ds->has_io_time = true;
+
+      if (discard_time)
+	ds->has_discard = true;
+
+      if (flush_time)
+	ds->has_flush = true;
 
     } /* if (is_disk) */
 
@@ -901,6 +1003,16 @@ static int disk_read(void) {
         submit_in_progress(output_name, in_progress);
       if (ds->has_io_time)
         submit_io_time(output_name, io_time, weighted_time);
+      if (ds->has_discard) {
+	submit_one(output_name, "disk_octets_complex", "discard", ds->discard_bytes);
+	submit_one(output_name, "disk_merged_complex", "discard", ds->discard_merged);
+	submit_one(output_name, "disk_ops_complex", "discard", ds->discard_ops);
+	submit_one(output_name, "disk_time_complex", "discard", ds->avg_discard_time);
+      }
+      if (ds->has_flush) {
+	submit_one(output_name, "disk_ops_complex", "flush", ds->flush_ops,);
+	submit_one(output_name, "disk_time_complex", "flush", ds->avg_flush_time);
+      }
     } /* if (is_disk) */
 
 #if HAVE_LIBUDEV_H
